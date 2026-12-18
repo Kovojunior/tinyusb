@@ -146,6 +146,13 @@ typedef struct {
 
 static xfer_ctl_t xfer_status[CFG_TUD_ENDPPOINT_MAX][2];
 static ep_alloc_t ep_alloc_status[FSDEV_EP_COUNT];
+/* AIOC descriptors use 7 physical slots (EP0, three distinct ISO, HID,
+ * CDC data pair, CDC notification). Reserve only those BTABLE entries.
+ * Never allocate an unreserved eighth slot. */
+#ifndef AIOC_FSDEV_ALLOC_SLOTS
+#define AIOC_FSDEV_ALLOC_SLOTS FSDEV_EP_COUNT
+#endif
+_Static_assert(AIOC_FSDEV_ALLOC_SLOTS <= FSDEV_EP_COUNT, "BTABLE allocation exceeds hardware");
 static uint8_t remoteWakeCountdown; // When wake is requested
 
 //--------------------------------------------------------------------+
@@ -165,9 +172,14 @@ static bool dcd_write_packet_memory(uint16_t dst, const void *__restrict src, ui
 static bool dcd_read_packet_memory(void *__restrict dst, uint16_t src, uint16_t nbytes);
 
 static bool dcd_write_packet_memory_ff(tu_fifo_t *ff, uint16_t dst, uint16_t wNBytes);
-static bool dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBytes);
+static uint16_t dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBytes);
+TU_ATTR_WEAK void dcd_iso_out_fifo_written_cb(uint8_t ep, uint16_t received, uint16_t written) { (void)ep; (void)received; (void)written; }
 
-static void edpt0_open(uint8_t rhport);
+TU_ATTR_WEAK void dcd_aioc_pma_usage_cb(uint16_t used) { (void)used; }
+TU_ATTR_WEAK void dcd_aioc_pma_error_cb(bool allocation) { (void)allocation; }
+TU_ATTR_WEAK void dcd_aioc_bus_event_cb(uint8_t event) { (void)event; }
+
+static bool edpt0_open(uint8_t rhport);
 
 TU_ATTR_ALWAYS_INLINE static inline void edpt0_prepare_setup(void) {
    btable_set_rx_bufsize(0, BTABLE_BUF_RX, 8);
@@ -265,9 +277,11 @@ static void handle_bus_reset(uint8_t rhport) {
   }
 
   // Reset PMA allocation
-  ep_buf_ptr = FSDEV_BTABLE_BASE + 8 * FSDEV_EP_COUNT;
+  ep_buf_ptr = FSDEV_BTABLE_BASE + 8 * AIOC_FSDEV_ALLOC_SLOTS;
 
-  edpt0_open(rhport); // open control endpoint (both IN & OUT)
+  tu_memclr(xfer_status, sizeof(xfer_status));
+  dcd_aioc_pma_usage_cb(ep_buf_ptr);
+  if (!edpt0_open(rhport)) return; // configuration cannot fit: leave USB function disabled
 
   FSDEV_REG->DADDR = USB_DADDR_EF; // Enable USB Function
 }
@@ -334,9 +348,13 @@ static void handle_ctr_rx(uint32_t ep_id) {
   }
   uint16_t const rx_count = btable_get_count(ep_id, buf_id);
   uint16_t pma_addr = (uint16_t) btable_get_addr(ep_id, buf_id);
+  if (is_iso && !xfer->ff && !xfer->buffer) return; // no active transfer after alt0
 
   if (xfer->ff) {
-    dcd_read_packet_memory_ff(xfer->ff, pma_addr, rx_count);
+    /* For AIOC PCM16 stereo OUT, reject a malformed partial frame rather
+       than desynchronising the ring. Report actual bytes copied, including full-ring rejection. */
+    uint16_t written = dcd_read_packet_memory_ff(xfer->ff, pma_addr, is_iso ? (rx_count & ~3U) : rx_count);
+    if (is_iso) dcd_iso_out_fifo_written_cb(ep_num, rx_count, written);
   } else {
     dcd_read_packet_memory(xfer->buffer + xfer->queued_len, pma_addr, rx_count);
   }
@@ -367,6 +385,12 @@ static void handle_ctr_rx(uint32_t ep_id) {
 
 void dcd_int_handler(uint8_t rhport) {
   uint32_t int_status = FSDEV_REG->ISTR;
+  /* Capture before RESET's early return too. This flag is an event indicator,
+     not a count of the individual lost packets. */
+  if (int_status & USB_ISTR_PMAOVR) {
+    dcd_aioc_pma_error_cb(false);
+    FSDEV_REG->ISTR = (fsdev_bus_t)~USB_ISTR_PMAOVR;
+  }
 
   /* Put SOF flag at the beginning of ISR in case to get least amount of jitter if it is used for timing purposes */
   if (int_status & USB_ISTR_SOF) {
@@ -377,6 +401,7 @@ void dcd_int_handler(uint8_t rhport) {
   if (int_status & USB_ISTR_RESET) {
     // USBRST is start of reset.
     FSDEV_REG->ISTR = (fsdev_bus_t)~USB_ISTR_RESET;
+    dcd_aioc_bus_event_cb(0);
     handle_bus_reset(rhport);
     dcd_event_bus_reset(0, TUSB_SPEED_FULL, true);
     return; // Don't do the rest of the things here; perhaps they've been cleared?
@@ -387,6 +412,7 @@ void dcd_int_handler(uint8_t rhport) {
     FSDEV_REG->CNTR &= ~USB_CNTR_FSUSP;
 
     FSDEV_REG->ISTR = (fsdev_bus_t)~USB_ISTR_WKUP;
+    dcd_aioc_bus_event_cb(2);
     dcd_event_bus_signal(0, DCD_EVENT_RESUME, true);
   }
 
@@ -400,6 +426,7 @@ void dcd_int_handler(uint8_t rhport) {
 
     /* clear of the ISTR bit must be done after setting of CNTR_FSUSP */
     FSDEV_REG->ISTR = (fsdev_bus_t)~USB_ISTR_SUSP;
+    dcd_aioc_bus_event_cb(1);
     dcd_event_bus_signal(0, DCD_EVENT_SUSPEND, true);
   }
 
@@ -456,8 +483,8 @@ void dcd_int_handler(uint8_t rhport) {
     }
   }
 
-  if (int_status & USB_ISTR_PMAOVR) {
-    TU_BREAKPOINT();
+  if (FSDEV_REG->ISTR & USB_ISTR_PMAOVR) {
+    dcd_aioc_pma_error_cb(false);
     FSDEV_REG->ISTR = (fsdev_bus_t)~USB_ISTR_PMAOVR;
   }
 }
@@ -493,17 +520,17 @@ static uint32_t dcd_pma_alloc(uint16_t len, bool dbuf)
   (void) blsize;
   (void) num_block;
 
-  uint32_t addr = ep_buf_ptr;
-  ep_buf_ptr = (uint16_t)(ep_buf_ptr + aligned_len); // increment buffer pointer
-
-  if (dbuf) {
-    addr |= ((uint32_t)ep_buf_ptr) << 16;
-    ep_buf_ptr = (uint16_t)(ep_buf_ptr + aligned_len); // increment buffer pointer
+  uint32_t start = ep_buf_ptr;
+  uint32_t end = start + (dbuf ? 2U : 1U)*aligned_len;
+  /* Fail before committing the allocator or touching a buffer/table entry. */
+  if (end > FSDEV_PMA_SIZE || aligned_len == 0) {
+    dcd_aioc_pma_error_cb(true);
+    return 0xFFFF;
   }
-
-  // Verify packet buffer is not overflowed
-  TU_ASSERT(ep_buf_ptr <= FSDEV_PMA_SIZE, 0xFFFF);
-
+  uint32_t addr = start;
+  if (dbuf) addr |= (start+aligned_len)<<16;
+  ep_buf_ptr = (uint16_t)end;
+  dcd_aioc_pma_usage_cb(ep_buf_ptr);
   return addr;
 }
 
@@ -515,7 +542,7 @@ static uint8_t dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type)
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
-  for (uint8_t i = 0; i < FSDEV_EP_COUNT; i++) {
+  for (uint8_t i = 0; i < AIOC_FSDEV_ALLOC_SLOTS; i++) {
     // Check if already allocated
     if (ep_alloc_status[i].allocated[dir] &&
         ep_alloc_status[i].ep_type == ep_type &&
@@ -541,15 +568,16 @@ static uint8_t dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type)
     }
   }
 
-  // Allocation failed
-  TU_ASSERT(0);
+  // Allocation failed (no free physical slot).
+  dcd_aioc_pma_error_cb(true);
+  return 0xFF;
 }
 
-void edpt0_open(uint8_t rhport) {
+bool edpt0_open(uint8_t rhport) {
   (void) rhport;
 
-  dcd_ep_alloc(0x0, TUSB_XFER_CONTROL);
-  dcd_ep_alloc(0x80, TUSB_XFER_CONTROL);
+  if (dcd_ep_alloc(0x0, TUSB_XFER_CONTROL)!=0 ||
+      dcd_ep_alloc(0x80, TUSB_XFER_CONTROL)!=0) return false;
 
   xfer_status[0][0].max_packet_size = CFG_TUD_ENDPOINT0_SIZE;
   xfer_status[0][0].ep_idx = 0;
@@ -559,6 +587,7 @@ void edpt0_open(uint8_t rhport) {
 
   uint16_t pma_addr0 = dcd_pma_alloc(CFG_TUD_ENDPOINT0_SIZE, false);
   uint16_t pma_addr1 = dcd_pma_alloc(CFG_TUD_ENDPOINT0_SIZE, false);
+  if (pma_addr0==0xFFFF || pma_addr1==0xFFFF) return false;
 
   btable_set_addr(0, BTABLE_BUF_RX, pma_addr0);
   btable_set_addr(0, BTABLE_BUF_TX, pma_addr1);
@@ -571,6 +600,7 @@ void edpt0_open(uint8_t rhport) {
 
   edpt0_prepare_setup(); // prepare for setup packet
   ep_write(0, ep_reg, false);
+  return true;
 }
 
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
@@ -580,7 +610,7 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
   tusb_dir_t const dir = tu_edpt_dir(ep_addr);
   const uint16_t packet_size = tu_edpt_packet_size(desc_ep);
   uint8_t const ep_idx = dcd_ep_alloc(ep_addr, desc_ep->bmAttributes.xfer);
-  TU_ASSERT(ep_idx < FSDEV_EP_COUNT);
+  TU_ASSERT(ep_idx < AIOC_FSDEV_ALLOC_SLOTS);
 
   uint32_t ep_reg = ep_read(ep_idx) & ~USB_EPREG_MASK;
   ep_reg |= tu_edpt_number(ep_addr) | USB_EP_CTR_TX | USB_EP_CTR_RX;
@@ -601,6 +631,7 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
 
   /* Create a packet memory buffer area. */
   uint16_t pma_addr = dcd_pma_alloc(packet_size, false);
+  TU_ASSERT(pma_addr != 0xFFFF);
   btable_set_addr(ep_idx, dir == TUSB_DIR_IN ? BTABLE_BUF_TX : BTABLE_BUF_RX, pma_addr);
 
   xfer_ctl_t *xfer = xfer_ctl_ptr(ep_num, dir);
@@ -626,8 +657,8 @@ void dcd_edpt_close_all(uint8_t rhport) {
   dcd_int_disable(rhport);
 
   for (uint32_t i = 1; i < FSDEV_EP_COUNT; i++) {
-    // Reset endpoint
-    ep_write(i, 0, false);
+    // Reset endpoint; STAT bits are toggle-on-write, not ordinary writable flags.
+    ep_write(i, ep_read(i)&(EP_STAT_MASK(TUSB_DIR_OUT)|EP_STAT_MASK(TUSB_DIR_IN)), false);
     // Clear EP allocation status
     ep_alloc_status[i].ep_num = 0xFF;
     ep_alloc_status[i].ep_type = 0xFF;
@@ -635,10 +666,11 @@ void dcd_edpt_close_all(uint8_t rhport) {
     ep_alloc_status[i].allocated[1] = false;
   }
 
+  // Reset PMA allocation and stale transfer pointers before IRQs resume.
+  for (uint32_t i=1; i<CFG_TUD_ENDPPOINT_MAX; i++) tu_memclr(xfer_status[i], sizeof(xfer_status[i]));
+  ep_buf_ptr = FSDEV_BTABLE_BASE + 8 * AIOC_FSDEV_ALLOC_SLOTS + 2 * CFG_TUD_ENDPOINT0_SIZE;
+  dcd_aioc_pma_usage_cb(ep_buf_ptr);
   dcd_int_enable(rhport);
-
-  // Reset PMA allocation
-  ep_buf_ptr = FSDEV_BTABLE_BASE + 8 * CFG_TUD_ENDPPOINT_MAX + 2 * CFG_TUD_ENDPOINT0_SIZE;
 }
 
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
@@ -647,6 +679,7 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
   uint8_t const ep_idx = dcd_ep_alloc(ep_addr, TUSB_XFER_ISOCHRONOUS);
+  TU_ASSERT(ep_idx < AIOC_FSDEV_ALLOC_SLOTS);
 
   /* Create a packet memory buffer area. Enable double buffering for devices with 2048 bytes PMA,
      for smaller devices double buffering occupy too much space. */
@@ -658,6 +691,7 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
   uint16_t pma_addr2 = pma_addr;
 #endif
 
+  TU_ASSERT((uint16_t)pma_addr != 0xFFFF);
   btable_set_addr(ep_idx, 0, pma_addr);
   btable_set_addr(ep_idx, 1, pma_addr2);
 
@@ -666,6 +700,36 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
 
   return true;
 }
+
+#if AIOC_FSDEV_ISO_DEACTIVATE
+void dcd_aioc_iso_deactivate(uint8_t rhport, uint8_t ep_addr) {
+  uint8_t epnum=tu_edpt_number(ep_addr);
+  tusb_dir_t dir=tu_edpt_dir(ep_addr);
+  xfer_ctl_t *xfer=xfer_ctl_ptr(epnum,dir);
+  uint8_t ep_idx=xfer->ep_idx;
+  if (ep_idx==0 || ep_idx>=AIOC_FSDEV_ALLOC_SLOTS) return;
+  dcd_int_disable(rhport);
+  uint32_t reg=ep_read(ep_idx);
+  /* STAT bits are toggle-on-write. Disable both directions of this exclusively
+     allocated ISO slot while keeping CTR bits until the pending OUT is copied. */
+  ep_write(ep_idx, (reg & (USB_EPREG_MASK | EP_STAT_MASK(TUSB_DIR_OUT) | EP_STAT_MASK(TUSB_DIR_IN))) |
+           USB_EP_CTR_RX | USB_EP_CTR_TX, false);
+  reg=ep_read(ep_idx);
+  if (dir==TUSB_DIR_OUT && (reg & USB_EP_CTR_RX) && xfer->ff) {
+    uint8_t buf_id=(reg & USB_EP_DTOG_RX)?0:1;
+    uint16_t received=btable_get_count(ep_idx,buf_id);
+    uint16_t written=dcd_read_packet_memory_ff(xfer->ff,(uint16_t)btable_get_addr(ep_idx,buf_id),received & ~3U);
+    dcd_iso_out_fifo_written_cb(epnum,received,written);
+  }
+  /* Clear both pending transfers; do not generate a completion for a closed EP.
+     Re-activation uses the same slot and PMA addresses, not another allocation. */
+  ep_write(ep_idx, ep_read(ep_idx)&USB_EPREG_MASK&~(USB_EP_CTR_RX|USB_EP_CTR_TX), false);
+  xfer->buffer=NULL; xfer->ff=NULL;
+  xfer->total_len=xfer->queued_len=0;
+  xfer->iso_in_sending=false;
+  dcd_int_enable(rhport);
+}
+#endif
 
 bool dcd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
   (void)rhport;
@@ -920,8 +984,8 @@ static bool dcd_write_packet_memory_ff(tu_fifo_t *ff, uint16_t dst, uint16_t wNB
 }
 
 // Read from PMA to FIFO
-static bool dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBytes) {
-  if (wNBytes == 0) return true;
+static uint16_t dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBytes) {
+  if (wNBytes == 0) return 0;
 
   // Since we copy into a ring buffer FIFO, a wrap might occur making it necessary to conduct two copies
   // Check for first linear part
@@ -931,6 +995,7 @@ static bool dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBy
   uint16_t cnt_lin = tu_min16(wNBytes, info.len_lin);
   uint16_t cnt_wrap = tu_min16(wNBytes - cnt_lin, info.len_wrap);
   uint16_t cnt_total = cnt_lin + cnt_wrap;
+  if (!cnt_total) return 0;
 
   // We want to read from the FIFO and write it into the PMA, if LIN part is ODD and has WRAPPED part,
   // last lin byte will be combined with wrapped part To ensure PMA is always access aligned
@@ -966,10 +1031,10 @@ static bool dcd_read_packet_memory_ff(tu_fifo_t *ff, uint16_t src, uint16_t wNBy
   }
 
   // read the rest of the wrapped part
-  dcd_read_packet_memory(dst8, src, cnt_wrap);
+  if (cnt_wrap) dcd_read_packet_memory(dst8, src, cnt_wrap);
 
   tu_fifo_advance_write_pointer(ff, cnt_total);
-  return true;
+  return cnt_total;
 }
 
 #endif

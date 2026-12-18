@@ -584,14 +584,16 @@ void tud_task_ext(uint32_t timeout_ms, bool in_isr) {
     switch (event.event_id) {
       case DCD_EVENT_BUS_RESET:
         TU_LOG_USBD(": %s Speed\r\n", tu_str_speed[event.bus_reset.speed]);
+        /* AIOC: release application audio/PTT before resetting class FIFOs. */
+        tud_umount_cb();
         usbd_reset(event.rhport);
         _usbd_dev.speed = event.bus_reset.speed;
         break;
 
       case DCD_EVENT_UNPLUGGED:
         TU_LOG_USBD("\r\n");
-        usbd_reset(event.rhport);
         tud_umount_cb();
+        usbd_reset(event.rhport);
         break;
 
       case DCD_EVENT_SETUP_RECEIVED:

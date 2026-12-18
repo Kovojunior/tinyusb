@@ -60,6 +60,9 @@
 #include "device/usbd_pvt.h"
 
 #include "audio_device.h"
+#if AIOC_FSDEV_ISO_DEACTIVATE
+extern void dcd_aioc_iso_deactivate(uint8_t rhport, uint8_t ep_addr);
+#endif
 
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
@@ -575,6 +578,8 @@ TU_ATTR_WEAK bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_reque
 tu_static CFG_TUD_MEM_SECTION audiod_function_t _audiod_fct[CFG_TUD_AUDIO];
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
+TU_ATTR_WEAK void tud_audio_rx_done_written_cb(uint16_t received,uint16_t written) {(void)received;(void)written;}
+
 static bool audiod_rx_done_cb(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_received);
 #endif
 
@@ -743,7 +748,9 @@ static bool audiod_rx_done_cb(uint8_t rhport, audiod_function_t* audio, uint16_t
 
 #if USE_LINEAR_BUFFER_RX
   // Data currently is in linear buffer, copy into EP OUT FIFO
-  TU_VERIFY(tu_fifo_write_n(&audio->ep_out_ff, audio->lin_buf_out, n_bytes_received));
+  // AIOC stereo frame alignment; non-overwriting ring, exact rejected byte count.
+  uint16_t written=tu_fifo_write_n(&audio->ep_out_ff, audio->lin_buf_out, n_bytes_received & ~3U);
+  tud_audio_rx_done_written_cb(n_bytes_received,written);
 
   // Schedule for next receive
   TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz), false);
@@ -1363,7 +1370,7 @@ void audiod_init(void)
     {
 #if CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ > 0
       case 0:
-        tu_fifo_config(&audio->ep_out_ff, audio_ep_out_sw_buf_1, CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ, 1, true);
+        tu_fifo_config(&audio->ep_out_ff, audio_ep_out_sw_buf_1, CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ, 1, false);
 #if CFG_FIFO_MUTEX
         tu_fifo_config_mutex(&audio->ep_out_ff, NULL, osal_mutex_create(&ep_out_ff_mutex_rd_1));
 #endif
@@ -1570,8 +1577,10 @@ bool audiod_deinit(void) {
   return false; // TODO not implemented yet
 }
 
+TU_ATTR_WEAK void tud_audio_reset_cb(void) {}
 void audiod_reset(uint8_t rhport)
 {
+  tud_audio_reset_cb();
   (void) rhport;
 
   for(uint8_t i=0; i<CFG_TUD_AUDIO; i++)
@@ -1841,6 +1850,9 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const * 
   uint8_t func_id, idxItf;
   uint8_t const *p_desc;
   TU_VERIFY(audiod_get_AS_interface_index_global(itf, &func_id, &idxItf, &p_desc));
+#if AIOC_FSDEV_ISO_DEACTIVATE
+  TU_VERIFY(alt <= 1); // AIOC descriptors only advertise alt0/alt1
+#endif
 
   audiod_function_t* audio = &_audiod_fct[func_id];
 
@@ -1851,20 +1863,20 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const * 
     audio->ep_in_as_intf_num = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
     usbd_edpt_close(rhport, audio->ep_in);
+  #elif AIOC_FSDEV_ISO_DEACTIVATE
+    if (alt==0) dcd_aioc_iso_deactivate(rhport, audio->ep_in);
   #endif
 
-    // Clear FIFOs, since data is no longer valid
+    TU_VERIFY(tud_audio_set_itf_close_EP_cb(rhport, p_request));
+    // Keep active capture data on same-alt reselect.
   #if !CFG_TUD_AUDIO_ENABLE_ENCODING
-    tu_fifo_clear(&audio->ep_in_ff);
+    if (alt==0) tu_fifo_clear(&audio->ep_in_ff);
   #else
     for (uint8_t cnt = 0; cnt < audio->n_tx_supp_ff; cnt++)
     {
       tu_fifo_clear(&audio->tx_supp_ff[cnt]);
     }
   #endif
-
-    // Invoke callback - can be used to stop data sampling
-    TU_VERIFY(tud_audio_set_itf_close_EP_cb(rhport, p_request));
 
     audio->ep_in = 0;                           // Necessary?
 
@@ -1882,20 +1894,25 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const * 
     audio->ep_out_as_intf_num = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
     usbd_edpt_close(rhport, audio->ep_out);
+  #elif AIOC_FSDEV_ISO_DEACTIVATE
+    if (alt==0) {
+      dcd_aioc_iso_deactivate(rhport, audio->ep_out);
+    #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
+      if (audio->ep_fb) dcd_aioc_iso_deactivate(rhport, audio->ep_fb);
+    #endif
+    }
   #endif
 
-    // Clear FIFOs, since data is no longer valid
+    // AIOC: retain pending playback for the DAC close drain. start_tx clears on a true new opening.
+    TU_VERIFY(tud_audio_set_itf_close_EP_cb(rhport, p_request));
   #if !CFG_TUD_AUDIO_ENABLE_DECODING
-    tu_fifo_clear(&audio->ep_out_ff);
+    // Ring retained until the app resets or opens a new stream.
   #else
     for (uint8_t cnt = 0; cnt < audio->n_rx_supp_ff; cnt++)
     {
       tu_fifo_clear(&audio->rx_supp_ff[cnt]);
     }
   #endif
-
-    // Invoke callback - can be used to stop data sampling
-    TU_VERIFY(tud_audio_set_itf_close_EP_cb(rhport, p_request));
 
     audio->ep_out = 0;                          // Necessary?
 

@@ -43,7 +43,7 @@
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
 //--------------------------------------------------------------------+
-#define BULK_PACKET_SIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#define BULK_PACKET_SIZE CFG_TUD_CDC_EP_BUFSIZE /* AIOC descriptors use this exact MPS, including ZLP */
 
 typedef struct {
   uint8_t itf_num;
@@ -352,6 +352,8 @@ uint16_t cdcd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
 // Invoked when a control transfer occurred on an interface of this class
 // Driver response accordingly to the request and the transfer stage (setup/data/ack)
 // return false to stall control endpoint (e.g unsupported request)
+TU_ATTR_WEAK void tud_cdc_line_state_setup_cb(uint8_t itf, uint16_t value) { (void)itf; (void)value; }
+
 bool cdcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const* request) {
   // Handle class request only
   TU_VERIFY(request->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS);
@@ -385,6 +387,7 @@ bool cdcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
 
     case CDC_REQUEST_SET_CONTROL_LINE_STATE:
       if (stage == CONTROL_STAGE_SETUP) {
+        tud_cdc_line_state_setup_cb(itf, request->wValue);
         tud_control_status(rhport, request);
       } else if (stage == CONTROL_STAGE_ACK) {
         // CDC PSTN v1.2 section 6.3.12
